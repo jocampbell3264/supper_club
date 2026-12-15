@@ -310,10 +310,11 @@
        ===================================================== */
     const CONFIG = {
       // Address of the Supper Club server (see README.md).
-      //   Same computer:        "http://localhost:5000"
-      //   Another computer:     "http://192.168.1.25:5000"
-      //   Once hosted online:   "https://your-server-address"
-      API_URL: "http://localhost:5000",
+      //   Leave it as "" when the server itself serves this page. That covers
+      //   localhost, other computers on your network, and the hosted site.
+      //   Only fill it in if this page lives somewhere else than the server:
+      //   "https://your-server-address"
+      API_URL: "",
 
       // How often (in seconds) to check the server for changes.
       POLL_SECONDS: 4,
@@ -701,8 +702,6 @@
       });
     }
 
-    function isTestMode() { return $("#testMode") && $("#testMode").checked; }
-
 
     /* =====================================================
        SCREENS (each returns HTML)
@@ -892,10 +891,9 @@
         return `<div class="card"><p class="note" style="margin:0">No table is set yet. Mark the nights you’re free, then plan one.</p></div>`;
       }
 
-      const testMode = isTestMode();
       const daysAway = (fromIso(dinner.date) - startOfToday()) / 86400000;
-      const restaurantVisible = testMode || daysAway <= 1;
-      const dinnerHasHappened = testMode || daysAway <= 0;
+      const restaurantVisible = daysAway <= 1;
+      const dinnerHasHappened = daysAway <= 0;
       const iAmPicker = dinner.picker_id === state.user.id;
       const iAmAttending = dinner.attendees.includes(state.user.id);
       const myRating = g.ratings.find((r) => r.user_id === state.user.id);
@@ -938,9 +936,7 @@
         <div class="actions">
           ${dinnerHasHappened ? `<button class="ghost" onclick="closeDinner()">Close dinner &amp; save to history</button>` : ""}
           <button class="ghost" onclick="cancelDinner()">Cancel dinner</button>
-        </div>
-        <label class="note"><input type="checkbox" id="testMode" ${testMode ? "checked" : ""}
-          onchange="render()"> Test mode (skip date rules)</label>`;
+        </div>`;
     }
 
     function historyTab() {
@@ -1028,8 +1024,8 @@
       if (!state.token) { app.innerHTML = authScreen(); return; }
 
       if (state.offline) {
-        app.innerHTML = `<div class="flash">Can’t reach the server at <b>${escapeHtml(CONFIG.API_URL)}</b>.
-          Is it running? Check <code>API_URL</code> at the top of this file's script.</div>`;
+        app.innerHTML = `<div class="flash">Can’t reach the server${CONFIG.API_URL ? " at <b>" + escapeHtml(CONFIG.API_URL) + "</b>" : ""}.
+          Check your connection and try again in a moment.</div>`;
         return;
       }
 
