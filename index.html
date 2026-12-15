@@ -231,7 +231,21 @@
       vertical-align: 3px;
     }
     nav.sub { flex-wrap: wrap; gap: 0; }
-    nav.sub button { padding: 6px 6px 14px; font-size: 16px; }
+    nav.sub button { position: relative; padding: 6px 6px 14px; font-size: 16px; }
+    .tabping {
+      position: absolute;
+      top: -6px;
+      right: -4px;
+      display: grid;
+      place-items: center;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: var(--blush);
+      color: #2b1220;
+      font: 600 11px var(--sans);
+    }
     .btnrow { display: flex; gap: 10px; margin: 0 6px 28px; }
     .btnrow button { flex: 1; margin: 0; padding: 12px 8px; }
     .outline {
@@ -352,6 +366,7 @@
       searchQ: "",          // join-group search
       search: null,
       draftMessage: "",     // group message being typed
+      draftPrivate: false,  // "private group" box on the create form
       flash: "",
       offline: false,
       lastSnapshot: null,
@@ -449,7 +464,14 @@
         let data = null;
         if (state.screen === "home") data = state.home = await api("/api/home");
         else if (state.screen === "notifs") data = state.notifs = await api("/api/notifications");
-        else if (state.screen === "group") data = state.g = await api("/api/groups/" + state.gid);
+        else if (state.screen === "group") {
+          data = state.g = await api("/api/groups/" + state.gid);
+          // Looking at the Messages tab counts as reading them.
+          if (state.tab === "msgs" && state.g.unread_messages > 0) {
+            await api("/api/groups/" + state.gid + "/messages/read", "POST");
+            state.g.unread_messages = 0;
+          }
+        }
 
         const snapshot = JSON.stringify([me, data]);
         if (snapshot !== state.lastSnapshot || state.offline) changed = true;
@@ -499,6 +521,7 @@
       state.searchQ = "";
       state.search = null;
       state.draftMessage = "";
+      state.draftPrivate = false;
     }
 
     function go(screen, flash = "") {
@@ -512,7 +535,13 @@
     }
 
     function openGroup(id) { state.gid = id; state.tab = "avail"; go("group"); }
-    function goTab(tab) { clearDrafts(); state.tab = tab; state.flash = ""; render(); }
+    function goTab(tab) {
+      clearDrafts();
+      state.tab = tab;
+      state.flash = "";
+      render();
+      if (tab === "msgs") refresh(true);     // marks the messages as read right away
+    }
 
     function changeMonth(step) {
       const d = new Date(state.calYear, state.calMonth + step, 1);
@@ -582,7 +611,7 @@
       const invite = state.draftInvites.slice();
       if (pending && !invite.includes(pending)) invite.push(pending);
       try {
-        const result = await api("/api/groups", "POST", { name, invite });
+        const result = await api("/api/groups", "POST", { name, invite, is_public: !state.draftPrivate });
         state.draftName = "";
         state.draftInvites = [];
         state.gid = result.id;
@@ -670,10 +699,26 @@
         { date: dateIso, available: at === -1 }));
     }
 
+    // Only the owner plans the dinner, unless the owner can't make any of the best dates.
+    function ownerMustPlan() {
+      const g = state.g;
+      if (g.group.owner_id === state.user.id) return false;
+      const dates = datesInViewedMonth();
+      const best = Math.max(0, ...dates.map((d) => whoIsFree(d).length));
+      if (best < CONFIG.MIN_ATTENDEES) return false;
+      return dates.filter((d) => whoIsFree(d).length === best).some((d) => isFree(g.group.owner_id, d));
+    }
+
+    function ownerName() {
+      const owner = state.g.members.find((m) => m.id === state.g.group.owner_id);
+      return owner ? owner.username : "the owner";
+    }
+
     // Choose the best date, break ties, and pick a restaurant picker.
     async function planDinner() {
       const g = state.g;
       if (g.dinner) { state.flash = "A dinner is already planned. See the Dinner tab."; return; }
+      if (ownerMustPlan()) { state.flash = "Only " + escapeHtml(ownerName()) + " can plan this dinner right now."; return; }
 
       const dates = datesInViewedMonth();
       const best = Math.max(0, ...dates.map((d) => whoIsFree(d).length));
@@ -733,11 +778,43 @@
       });
     }
 
-    function cancelDinner() {
-      if (!confirm("Cancel this dinner? Everyone else in the group will get a notification.")) return;
+    function leaveDinner() {
+      const dinner = state.g.dinner;
+      const left = dinner.attendees.length - 1;
+      const message = left < CONFIG.MIN_ATTENDEES
+        ? "If you remove yourself, only " + left + " would be left, so the dinner will be cancelled and everyone will be notified. Continue?"
+        : "Remove yourself from this dinner? The other people on it will be notified.";
+      if (!confirm(message)) return;
       perform(async () => {
-        await api("/api/groups/" + state.gid + "/dinner", "DELETE");
-        state.flash = "Dinner cancelled.";
+        const result = await api("/api/groups/" + state.gid + "/dinner/leave", "POST");
+        if (result.cancelled) {
+          state.flash = "You removed yourself, and the dinner was cancelled because fewer than " + CONFIG.MIN_ATTENDEES + " people were left.";
+        } else {
+          state.flash = "You’re off this dinner." +
+            (result.new_picker ? " The restaurant pick passes to " + escapeHtml(result.new_picker) + "." : "");
+        }
+      });
+    }
+
+    function joinDinner() {
+      perform(async () => {
+        await api("/api/groups/" + state.gid + "/dinner/join", "POST");
+        state.flash = "You’re on this dinner.";
+      });
+    }
+
+    function makeOwner(userId, username) {
+      if (!confirm("Make " + username + " the owner of this group? You’ll stay in the group as a regular member.")) return;
+      perform(async () => {
+        await api("/api/groups/" + state.gid + "/owner", "POST", { user_id: userId });
+        state.flash = escapeHtml(username) + " is now the owner.";
+      });
+    }
+
+    function setPrivacy(isPublic) {
+      perform(async () => {
+        await api("/api/groups/" + state.gid, "PATCH", { is_public: isPublic });
+        state.flash = isPublic ? "This group is now public." : "This group is now private.";
       });
     }
 
@@ -779,7 +856,7 @@
         <div class="card tap" onclick="openGroup(${g.id})">
           <div class="gname">${escapeHtml(g.name)}</div>
           <div class="note" style="margin:0">
-            ${plural(g.members, "member")} ·
+            ${g.is_public ? "" : "Private · "}${plural(g.members, "member")} ·
             ${g.next_dinner ? "Next dinner " + escapeHtml(shortDate(g.next_dinner)) : "No dinner planned"}
           </div>
         </div>`).join("");
@@ -813,6 +890,10 @@
             <button type="button" class="ghost" onclick="addInvite()">Add</button>
           </div>
           <div class="chips">${chips}</div>
+          <label class="note" style="margin:14px 0 0">
+            <input type="checkbox" ${state.draftPrivate ? "checked" : ""} onchange="state.draftPrivate = this.checked">
+            Private group: invite only, and it won’t show up in search
+          </label>
           <button class="primary" type="submit">Create group</button>
         </form>`;
     }
@@ -937,7 +1018,9 @@
             Tap a date to mark yourself available (pink). Each date shows how many of the
             ${total} members can come; the date with a star has the most.
           </p>
-          <button class="primary" onclick="perform(planDinner)">Plan dinner for ${monthName}</button>
+          ${ownerMustPlan()
+            ? `<p class="note" style="margin-bottom:0"><b>${escapeHtml(ownerName())}</b> plans the dinners. If ${escapeHtml(ownerName())} can’t make the best dates, anyone in the group can plan it.</p>`
+            : `<button class="primary" onclick="perform(planDinner)">Plan dinner for ${monthName}</button>`}
         </div>`;
     }
 
@@ -996,7 +1079,10 @@
         ${ratingHtml}
         <div class="actions">
           ${dinnerHasHappened ? `<button class="ghost" onclick="closeDinner()">Close dinner &amp; save to history</button>` : ""}
-          <button class="ghost" onclick="cancelDinner()">Cancel dinner</button>
+          ${iAmAttending
+            ? `<button class="ghost" onclick="leaveDinner()">Remove me from this dinner</button>`
+            : `<button class="ghost" onclick="joinDinner()">Add me to this dinner</button>`}
+          <p class="note" style="margin-top:8px">The dinner is only cancelled if fewer than ${CONFIG.MIN_ATTENDEES} people are left on it.</p>
         </div>`;
     }
 
@@ -1054,13 +1140,28 @@
 
     function membersTab() {
       const g = state.g;
+      const iAmOwner = g.group.owner_id === state.user.id;
       const rows = g.members.map((m) => `
         <div class="line">
           <span>${escapeHtml(m.username)}${m.id === state.user.id ? " (you)" : ""}</span>
-          ${m.id === g.group.owner_id ? `<span class="note" style="margin:0">Owner</span>` : ""}
+          ${m.id === g.group.owner_id
+            ? `<span class="note" style="margin:0">Owner</span>`
+            : iAmOwner ? `<button class="ghost" onclick="makeOwner(${m.id}, '${escapeHtml(m.username)}')">Make owner</button>` : ""}
         </div>`).join("");
+
+      const privacy = iAmOwner ? `
+        <div class="card">
+          <div class="k" style="margin-top:0">${g.group.is_public ? "Public group" : "Private group"}</div>
+          <p class="note">${g.group.is_public
+            ? "Anyone can find this group in search and ask to join."
+            : "Invite only. This group doesn’t show up in search, and people can’t ask to join."}</p>
+          <button class="ghost" onclick="setPrivacy(${g.group.is_public ? "false" : "true"})">
+            ${g.group.is_public ? "Make private" : "Make public"}</button>
+        </div>` : "";
+
       return `
         <div class="card">${rows}</div>
+        ${privacy}
         <form class="card" onsubmit="sendInvite(event)">
           <div class="k" style="margin-top:0">Invite someone</div>
           <p class="note">They’ll get a notification to accept.</p>
@@ -1075,12 +1176,17 @@
       const g = state.g;
       if (!g) return `<p class="note">Loading…</p>`;
       const tabs = [["avail", "Calendar"], ["dinner", "Dinner"], ["msgs", "Messages"], ["hist", "History"], ["members", "Members"]]
-        .map(([id, label]) => `<button class="${state.tab === id ? "on" : ""}" onclick="goTab('${id}')">${label}</button>`).join("");
+        .map(([id, label]) => {
+          const unread = id === "msgs" && state.tab !== "msgs" ? g.unread_messages : 0;
+          const ping = unread ? `<span class="tabping" aria-label="${unread} new">${unread > 9 ? "9+" : unread}</span>` : "";
+          return `<button class="${state.tab === id ? "on" : ""}" onclick="goTab('${id}')">${label}${ping}</button>`;
+        }).join("");
       const body = { avail: calendarTab, dinner: dinnerTab, msgs: messagesTab, hist: historyTab, members: membersTab }[state.tab]();
       return `
         <div class="group-title">
           <button class="ghost" onclick="go('home')">‹ Groups</button>
           <div class="gname">${escapeHtml(g.group.name)}</div>
+          ${g.group.is_public ? "" : `<div class="note" style="margin:0">Private group · invite only</div>`}
         </div>
         <nav class="sub">${tabs}</nav>
         ${flashHtml()}

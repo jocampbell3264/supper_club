@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS clubs (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     name     TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    owner_id INTEGER NOT NULL REFERENCES users(id)
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    is_public INTEGER NOT NULL DEFAULT 1          -- 0 = private: invite only, hidden from search
 );
 
 CREATE TABLE IF NOT EXISTS club_members (
@@ -82,6 +83,14 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_group ON messages (group_id, id);
 
+-- The newest message each person has seen in each group (drives the pink ping on the Messages tab).
+CREATE TABLE IF NOT EXISTS message_reads (
+    group_id INTEGER NOT NULL REFERENCES clubs(id),
+    user_id  INTEGER NOT NULL REFERENCES users(id),
+    last_id  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (group_id, user_id)
+);
+
 -- Notices: plain messages that stay until the user dismisses them.
 -- kind 'reminder': monthly "add your availability" (ref is the month, like 2026-12).
 -- kind 'cancelled': a planned dinner was cancelled.
@@ -124,6 +133,10 @@ def init_db(reset=False):
         dinner_columns = [row[1] for row in conn.execute("PRAGMA table_info(dinners)")]
         if "city" not in dinner_columns:
             conn.execute("ALTER TABLE dinners ADD COLUMN city TEXT NOT NULL DEFAULT ''")
+        club_columns = [row[1] for row in conn.execute("PRAGMA table_info(clubs)")]
+        if "is_public" not in club_columns:
+            # Groups that already exist stay public, the way they have always behaved.
+            conn.execute("ALTER TABLE clubs ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1")
         conn.commit()
 
 

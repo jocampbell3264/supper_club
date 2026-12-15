@@ -6,6 +6,7 @@ Serves index.html at "/" and a JSON API under "/api".
 Signed-in browsers send their session token in an "Authorization: Bearer ..." header.
 """
 import json
+import random
 import re
 import secrets
 import sqlite3
@@ -21,6 +22,7 @@ from setup_db import DB_PATH, init_db
 BASE = Path(__file__).parent
 app = Flask(__name__)
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
+MIN_ATTENDEES = 3          # a planned dinner is cancelled if fewer people than this remain
 
 # Make sure the tables exist. This runs when a web host imports this file,
 # not only when you start it yourself with "python server.py".
@@ -160,6 +162,25 @@ def ensure_monthly_reminders(user_id):
         db.commit()
 
 
+def owner_of(group_id):
+    return get_db().execute("SELECT owner_id FROM clubs WHERE id = ?", (group_id,)).fetchone()["owner_id"]
+
+
+def nice_date(iso):
+    """'2026-12-19' -> 'Saturday, December 19'"""
+    when = datetime.strptime(iso, "%Y-%m-%d")
+    return f"{when:%A, %B} {when.day}"
+
+
+def cancel_planned_dinner(group_id, dinner, text, notify_ids):
+    """Delete the planned dinner and leave a notice (that stays until dismissed) for each person."""
+    db = get_db()
+    for user_id in notify_ids:
+        add_notice(user_id, group_id, "cancelled", text)
+    db.execute("DELETE FROM ratings WHERE dinner_id = ?", (dinner["id"],))
+    db.execute("DELETE FROM dinners WHERE id = ?", (dinner["id"],))
+
+
 def dinner_to_dict(row):
     dinner = dict(row)
     dinner["attendees"] = json.loads(dinner["attendees"])
@@ -237,7 +258,7 @@ def me():
 def home_groups():
     user = current_user()
     rows = get_db().execute(
-        "SELECT c.id, c.name, "
+        "SELECT c.id, c.name, c.is_public, "
         " (SELECT COUNT(*) FROM club_members m WHERE m.group_id = c.id) AS members, "
         " (SELECT date FROM dinners d WHERE d.group_id = c.id AND d.status = 'planned') AS next_dinner "
         "FROM clubs c JOIN club_members cm ON cm.group_id = c.id "
@@ -264,14 +285,14 @@ def search():
     groups = [{"id": r["id"], "name": r["name"], "members": r["members"], "status": status(r["id"])}
               for r in db.execute(
                   "SELECT id, name, (SELECT COUNT(*) FROM club_members m WHERE m.group_id = clubs.id) AS members "
-                  "FROM clubs WHERE name LIKE ? ORDER BY name LIMIT 20", (like,))]
+                  "FROM clubs WHERE name LIKE ? AND is_public = 1 ORDER BY name LIMIT 20", (like,))]
 
     users = []
     for r in db.execute("SELECT id, username FROM users WHERE username LIKE ? AND id != ? "
                         "ORDER BY username LIMIT 20", (like, user["id"])):
         their_groups = db.execute(
             "SELECT c.id, c.name FROM clubs c JOIN club_members m ON m.group_id = c.id "
-            "WHERE m.user_id = ? ORDER BY c.name", (r["id"],)).fetchall()
+            "WHERE m.user_id = ? AND c.is_public = 1 ORDER BY c.name", (r["id"],)).fetchall()
         users.append({"username": r["username"],
                       "groups": [{"id": gr["id"], "name": gr["name"], "status": status(gr["id"])}
                                  for gr in their_groups]})
@@ -349,7 +370,8 @@ def create_group():
     if any(name_key(row["name"]) == name_key(name) for row in db.execute("SELECT name FROM clubs")):
         raise ApiError("A group with that name already exists", 409)
     try:
-        cur = db.execute("INSERT INTO clubs (name, owner_id) VALUES (?, ?)", (name, user["id"]))
+        cur = db.execute("INSERT INTO clubs (name, owner_id, is_public) VALUES (?, ?, ?)",
+                         (name, user["id"], 0 if body.get("is_public") is False else 1))
     except sqlite3.IntegrityError:
         raise ApiError("A group with that name already exists", 409)
     group_id = cur.lastrowid
@@ -362,9 +384,11 @@ def create_group():
 @app.post("/api/groups/<int:gid>/join")
 def request_join(gid):
     user = current_user()
-    club = get_db().execute("SELECT owner_id FROM clubs WHERE id = ?", (gid,)).fetchone()
+    club = get_db().execute("SELECT owner_id, is_public FROM clubs WHERE id = ?", (gid,)).fetchone()
     if not club:
         raise ApiError("Group not found", 404)
+    if not club["is_public"] and not is_member(gid, user["id"]):
+        raise ApiError("This group is private. You can only join if a member invites you.", 403)
     if not is_member(gid, user["id"]):
         add_request("join", gid, user["id"], club["owner_id"])
         get_db().commit()
@@ -381,11 +405,45 @@ def invite(gid):
     return jsonify(ok=True)
 
 
+@app.post("/api/groups/<int:gid>/owner")
+def change_owner(gid):
+    user = require_member(gid)
+    if owner_of(gid) != user["id"]:
+        raise ApiError("Only the group owner can do this", 403)
+    new_owner = (request.json or {}).get("user_id")
+    if not isinstance(new_owner, int) or new_owner == user["id"]:
+        raise ApiError("Choose another member")
+    if not is_member(gid, new_owner):
+        raise ApiError("That person isn't in this group")
+    db = get_db()
+    db.execute("UPDATE clubs SET owner_id = ? WHERE id = ?", (new_owner, gid))
+    # Join requests that were waiting for the old owner now go to the new one.
+    db.execute("UPDATE requests SET to_user_id = ? WHERE group_id = ? AND kind = 'join' "
+               "AND status = 'pending' AND to_user_id = ?", (new_owner, gid, user["id"]))
+    add_notice(new_owner, gid, "owner", f"{user['username']} made you the owner of this group.")
+    db.commit()
+    return jsonify(ok=True)
+
+
+@app.patch("/api/groups/<int:gid>")
+def update_group(gid):
+    user = require_member(gid)
+    if owner_of(gid) != user["id"]:
+        raise ApiError("Only the group owner can do this", 403)
+    is_public = (request.json or {}).get("is_public")
+    if not isinstance(is_public, bool):
+        raise ApiError("Choose public or private")
+    db = get_db()
+    db.execute("UPDATE clubs SET is_public = ? WHERE id = ?", (1 if is_public else 0, gid))
+    db.commit()
+    return jsonify(ok=True)
+
+
 @app.get("/api/groups/<int:gid>")
 def group_detail(gid):
     require_member(gid)
     db = get_db()
-    group = dict(db.execute("SELECT id, name, owner_id FROM clubs WHERE id = ?", (gid,)).fetchone())
+    group = dict(db.execute("SELECT id, name, owner_id, is_public FROM clubs WHERE id = ?", (gid,)).fetchone())
     members = [dict(r) for r in db.execute(
         "SELECT u.id, u.username FROM club_members m JOIN users u ON u.id = m.user_id "
         "WHERE m.group_id = ? ORDER BY u.username", (gid,))]
@@ -403,9 +461,15 @@ def group_detail(gid):
     messages = [dict(r) for r in db.execute(
         "SELECT id, user_id, body, created_at FROM messages WHERE group_id = ? "
         "ORDER BY id DESC LIMIT 100", (gid,))]
+    # Messages from other people that this user hasn't opened the Messages tab for yet.
+    me = current_user()["id"]
+    unread = db.execute(
+        "SELECT COUNT(*) FROM messages WHERE group_id = ? AND user_id != ? AND id > "
+        "COALESCE((SELECT last_id FROM message_reads WHERE group_id = ? AND user_id = ?), 0)",
+        (gid, me, gid, me)).fetchone()[0]
     return jsonify(group=group, members=members, availability=availability,
                    dinner=dinner_to_dict(current) if current else None,
-                   ratings=ratings, history=history, messages=messages)
+                   ratings=ratings, history=history, messages=messages, unread_messages=unread)
 
 
 # ---------- group messages ----------
@@ -436,6 +500,20 @@ def post_message(gid):
                      (gid, user["id"], body))
     db.commit()
     return jsonify(ok=True, id=cur.lastrowid)
+
+
+@app.post("/api/groups/<int:gid>/messages/read")
+def mark_messages_read(gid):
+    """Remember that this user has now seen everything posted so far."""
+    user = require_member(gid)
+    db = get_db()
+    db.execute(
+        "INSERT INTO message_reads (group_id, user_id, last_id) "
+        "VALUES (?, ?, COALESCE((SELECT MAX(id) FROM messages WHERE group_id = ?), 0)) "
+        "ON CONFLICT (group_id, user_id) DO UPDATE SET last_id = excluded.last_id",
+        (gid, user["id"], gid))
+    db.commit()
+    return jsonify(ok=True)
 
 
 @app.delete("/api/groups/<int:gid>/messages/<int:message_id>")
@@ -472,13 +550,36 @@ def set_availability(gid):
 
 @app.post("/api/groups/<int:gid>/dinner")
 def create_dinner(gid):
-    require_member(gid)
+    user = require_member(gid)
     if planned_dinner(gid):
         raise ApiError("A dinner is already planned", 409)
-    body = request.json
+    body = request.json or {}
     db = get_db()
+
+    try:
+        day = datetime.strptime(str(body.get("date")), "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise ApiError("That isn't a valid date")
+    attendees = body.get("attendees")
+    picker_id = body.get("picker_id")
+    if (not isinstance(attendees, list) or not all(isinstance(a, int) for a in attendees)
+            or len(set(attendees)) != len(attendees)):
+        raise ApiError("Attendees must be a list of members")
+    if len(attendees) < MIN_ATTENDEES:
+        raise ApiError(f"A dinner needs at least {MIN_ATTENDEES} people")
+    if not all(is_member(gid, a) for a in attendees) or picker_id not in attendees:
+        raise ApiError("The attendees and the picker must be group members")
+
+    # Only the owner plans the dinner, unless the owner can't make that date.
+    owner_id = owner_of(gid)
+    if user["id"] != owner_id:
+        owner_free = db.execute("SELECT 1 FROM availability WHERE group_id = ? AND user_id = ? AND date = ?",
+                                (gid, owner_id, day)).fetchone()
+        if owner_free:
+            raise ApiError("Only the group owner can plan this dinner, because they are available that day", 403)
+
     db.execute("INSERT INTO dinners (group_id, date, picker_id, attendees) VALUES (?, ?, ?, ?)",
-               (gid, body["date"], body["picker_id"], json.dumps(body["attendees"])))
+               (gid, day, picker_id, json.dumps(attendees)))
     db.commit()
     return jsonify(ok=True)
 
@@ -541,20 +642,71 @@ def close_dinner(gid):
     return jsonify(ok=True)
 
 
-@app.delete("/api/groups/<int:gid>/dinner")
-def cancel_dinner(gid):
+@app.post("/api/groups/<int:gid>/dinner/leave")
+def leave_dinner(gid):
+    """
+    Take yourself off the planned dinner. The dinner is only cancelled when fewer than
+    MIN_ATTENDEES people are left. If the restaurant picker leaves, the pick passes to someone else.
+    """
     user = require_member(gid)
     current = planned_dinner(gid)
-    if current:
+    if not current:
+        raise ApiError("No planned dinner", 404)
+    attendees = json.loads(current["attendees"])
+    if user["id"] not in attendees:
+        raise ApiError("You aren't on this dinner")
+    remaining = [a for a in attendees if a != user["id"]]
+    db = get_db()
+    when = nice_date(current["date"])
+
+    if len(remaining) < MIN_ATTENDEES:
+        everyone_else = [r["user_id"] for r in db.execute(
+            "SELECT user_id FROM club_members WHERE group_id = ? AND user_id != ?", (gid, user["id"]))]
+        cancel_planned_dinner(
+            gid, current,
+            f"{user['username']} removed themselves from the dinner planned for {when}. "
+            f"Fewer than {MIN_ATTENDEES} people were left, so the dinner was cancelled.", everyone_else)
+        db.commit()
+        return jsonify(ok=True, cancelled=True)
+
+    db.execute("DELETE FROM ratings WHERE dinner_id = ? AND user_id = ?", (current["id"], user["id"]))
+    new_picker = None
+    if current["picker_id"] == user["id"]:
+        # Not one of the last two pickers if possible, the same rule used when the dinner was planned.
+        recent = [r["picker_id"] for r in db.execute(
+            "SELECT picker_id FROM dinners WHERE group_id = ? AND status = 'completed' "
+            "ORDER BY date DESC LIMIT 2", (gid,))]
+        eligible = ([a for a in remaining if a not in recent]
+                    or [a for a in remaining if a not in recent[:1]] or remaining)
+        new_picker = random.choice(eligible)
+        db.execute("UPDATE dinners SET attendees = ?, picker_id = ?, restaurant = '', city = '' WHERE id = ?",
+                   (json.dumps(remaining), new_picker, current["id"]))
+        add_notice(new_picker, gid, "picker",
+                   f"{user['username']} left the dinner planned for {when}, so you are now the restaurant picker.")
+    else:
+        db.execute("UPDATE dinners SET attendees = ? WHERE id = ?", (json.dumps(remaining), current["id"]))
+    for other in remaining:
+        if other != new_picker:
+            add_notice(other, gid, "left", f"{user['username']} removed themselves from the dinner planned for {when}.")
+    db.commit()
+    new_picker_name = None
+    if new_picker:
+        new_picker_name = db.execute("SELECT username FROM users WHERE id = ?", (new_picker,)).fetchone()["username"]
+    return jsonify(ok=True, cancelled=False, new_picker=new_picker_name)
+
+
+@app.post("/api/groups/<int:gid>/dinner/join")
+def join_dinner(gid):
+    """Put yourself (back) on the planned dinner."""
+    user = require_member(gid)
+    current = planned_dinner(gid)
+    if not current:
+        raise ApiError("No planned dinner", 404)
+    attendees = json.loads(current["attendees"])
+    if user["id"] not in attendees:
+        attendees.append(user["id"])
         db = get_db()
-        # Tell everyone else in the group. The notice stays until they dismiss it.
-        when = datetime.strptime(current["date"], "%Y-%m-%d")
-        text = f"{user['username']} cancelled the dinner planned for {when:%A, %B} {when.day}."
-        for row in db.execute("SELECT user_id FROM club_members WHERE group_id = ? AND user_id != ?",
-                              (gid, user["id"])).fetchall():
-            add_notice(row["user_id"], gid, "cancelled", text)
-        db.execute("DELETE FROM ratings WHERE dinner_id = ?", (current["id"],))
-        db.execute("DELETE FROM dinners WHERE id = ?", (current["id"],))
+        db.execute("UPDATE dinners SET attendees = ? WHERE id = ?", (json.dumps(attendees), current["id"]))
         db.commit()
     return jsonify(ok=True)
 

@@ -36,16 +36,25 @@ If you ran the earlier version, your old database is backed up automatically as 
 - **Create group:** name it and invite people by username.
 - **Join group:** search group names, or search people to see their groups, then request to join.
 - **Notifications:** accept or decline invites (to you) and join requests (to groups you own). Messages stay until you dismiss them:
-  a monthly "add your availability" reminder for each group, and a notice when someone cancels a planned dinner.
-- **Group page:** Calendar, Dinner, History, Members (with invite).
-- **Messages tab:** a message board for each group. Only members can read or post (500 characters each). You can delete your own messages, and the group owner can delete anyone's. The 100 newest are shown.
+  a monthly "add your availability" reminder for each group, and a notice when a planned dinner is cancelled or someone leaves it.
+- **Group page:** Calendar, Dinner, Messages, History, Members (with invite).
+- **Owner:** the person who creates a group is its owner. The owner receives join requests, can hand ownership to another member
+  (Members tab > Make owner), can switch the group between public and private, and can delete any group message.
+- **Public and private groups:** public groups appear in search and anyone can ask to join. Private groups are invite only: they don't
+  appear in search (or in a person's group list), and join requests are refused. Choose this when creating the group, or change it later on the Members tab.
+- **Planning a dinner:** the owner plans it. Anyone else can plan it only when the owner has not marked themselves available on the best date(s),
+  so owners should mark their own availability.
+- **Leaving a dinner:** there is no "cancel for everyone" button. Each person can remove themselves from (or add themselves back to) the planned dinner.
+  The dinner is cancelled automatically only when fewer than 3 people are left, and everyone is notified. If the restaurant picker leaves,
+  the pick passes to another attendee (not one of the last two pickers if possible) and the city and restaurant are cleared.
+- **Messages tab:** a message board for each group. Only members can read or post (500 characters each). You can delete your own messages, and the group owner can delete anyone's. The 100 newest are shown. A small pink number appears on the Messages tab when other people have posted since you last opened it (it is remembered per person, so it follows you between devices).
 - **Dinner tab:** the restaurant picker enters the city (everyone in the group sees it right away) and the restaurant
   (hidden from everyone else until the day before).
 - Anything typed but not sent (the create-group form, the join search, unsaved dinner details) is cleared when you leave that screen or tab.
 
 ## Updating an existing database
 
-The server upgrades an older database automatically when it starts (it adds the `city` column and the `notices` and `messages` tables and keeps all existing data).
+The server upgrades an older database automatically when it starts (it adds the `city` and `is_public` columns and the `notices`, `messages`, and `message_reads` tables, and keeps all existing data; groups that already exist stay public).
 Monthly reminders are created the first time someone opens the app in a new month, so no scheduled job is needed. The server's clock (UTC on most hosts) decides when the month changes.
 
 ## Settings
