@@ -1,16 +1,53 @@
 # Supper Club
 
-Plan group dinners: find the best night, rotate who picks the restaurant, and
-keep a history with ratings. Users sign up, create or join groups, and each
-group has its own calendar, dinners, and history.
+A web app for planning recurring group dinners. Friends sign up, form a group, tap the nights they are free,
+and the app finds the best date, rotates who picks the restaurant, and keeps a history with ratings.
+
+**Try it live:** https://jocampbell3264.pythonanywhere.com  
+Built for ME 273 (Boise State), Culminating Project. Code and documents are in this repository.
+
+![Systems map](docs/systems_map.png)
+
+## Try it (about 2 minutes)
+
+A dinner needs at least **3 people**, so to see a whole dinner plan you need three accounts. The easiest way:
+
+1. Open the site in three browser windows (use a private/incognito window for the second and third, so the sign-ins stay separate).
+2. In each window tap **Sign up** and make a username and password (for example `reviewer1`, `reviewer2`, `reviewer3`).
+3. In window 1: **Create group**, give it a name, and invite the other two usernames. In windows 2 and 3: **Notifications**, then **Accept**.
+4. In all three windows open the group's **Calendar** and tap the same two or three upcoming Thursday to Sunday dates (they turn pink).
+5. In window 1 (the group owner): tap **Plan dinner**. Open the **Dinner** tab to see the date, the attendees and the restaurant picker.
+6. Try **Messages** (a pink number appears on the tab in the other windows), **Members** (make owner, public/private, remove or leave),
+   and **Remove me from this dinner** (the dinner is cancelled only if fewer than 3 people remain).
+
+Please do not use a password you use anywhere else.
+
+## Where to look in the code
+
+| What | Where |
+| --- | --- |
+| Screens and best-date logic (JavaScript) | `index.html` (`planDinner`, `ownerMustPlan`, `calendarTab`) |
+| Rules and database access (Python, Flask) | `server.py` (`drop_from_dinner`, `create_dinner`, `ensure_monthly_reminders`) |
+| Table definitions and upgrades | `setup_db.py` |
+| Demo data | `seed_db.py` (local use only) |
+| Systems map | `docs/systems_map.png` |
+| Pseudocode of the main logic | `docs/pseudocode.md` |
+| Screenshots and availability plot | `docs/` |
+| Technical report (PDF) | `docs/Supper Club Culminating Project Report.pdf` |
+| AI use documentation | `docs/AI Use Documentation Supper Club Part 3.docx` |
+
+## Tech stack
+
+Python 3 and Flask, SQLite (one file, `supper_club.db`), plain HTML, CSS and JavaScript (no framework), hosted on PythonAnywhere.
 
 ```
 supper-club/
 ├── index.html        the app (all pages); server address is set in CONFIG at the top of its script
 ├── server.py         Flask API + serves index.html
-├── setup_db.py       creates the database tables
-├── seed_db.py        fills the database with demo users and groups
+├── setup_db.py       creates and upgrades the database tables
+├── seed_db.py        fills a LOCAL database with demo users and groups
 ├── requirements.txt  Python dependency (Flask)
+├── docs/             systems map, pseudocode, screenshots, report, AI documentation
 └── .gitignore        keeps the database out of GitHub
 ```
 
@@ -24,10 +61,9 @@ python server.py
 
 Open **http://localhost:5000**.
 
-Demo accounts: `josh`, `sarah`, `mike`, `emily`, `jake`, `alex`. The password for all of them is `supper123`.
+Demo accounts (local only): `josh`, `sarah`, `mike`, `emily`, `jake`, `alex`. The password for all of them is `supper123`.
 Josh and Sarah each have a notification waiting. Or tap **Sign up** to make your own account.
-
-If you ran the earlier version, your old database is backed up automatically as `supper_club_old.db`.
+**Never run `seed_db.py` on the live site**, because it creates accounts with that known password.
 
 ## Pages
 
@@ -65,14 +101,13 @@ Monthly reminders are created the first time someone opens the app in a new mont
 
 Edit `CONFIG` at the top of the script in `index.html`. Leave `API_URL` as `""` (blank) when the server itself serves the page, which is the normal case locally and online. Only fill it in if the page is hosted somewhere other than the server.
 
-## Putting it on GitHub and online
+## Hosting
 
-GitHub stores the code, but **GitHub Pages can only host static files**, so it can serve
-`index.html` but cannot run `server.py` or keep the database. To get a working URL you need:
+The live site runs the Flask app on PythonAnywhere (free plan, so it has to be renewed by hand about monthly). To update it:
+commit and push here, then in a PythonAnywhere Bash console run `cd ~/supper_club && git pull`, and press **Reload** on the Web tab.
+`debug` is off, and the database file is never committed.
 
-1. `index.html` on GitHub Pages (or served by the Flask server itself), and
-2. `server.py` running on a Python host (Render, Railway, PythonAnywhere, etc.), with `API_URL`
-   in `index.html` set to that server's address.
+## Known limits
 
-Before going public: use HTTPS, and note that SQLite files can be wiped on some free hosts, so
-check how your host stores files. Passwords are stored hashed, but there is no email recovery or rate limiting yet.
+Sign-ins never expire; no password reset or limit on wrong passwords; the tie-break vote is simulated in the browser;
+the restaurant is hidden on screen only (the server still sends it); Cyrillic look-alike letters are not caught by the group-name check.
