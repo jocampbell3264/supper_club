@@ -68,7 +68,33 @@ CREATE TABLE IF NOT EXISTS dinners (
     restaurant TEXT NOT NULL DEFAULT '',
     status     TEXT NOT NULL DEFAULT 'planned',
     attendees  TEXT NOT NULL DEFAULT '[]',      -- JSON list of user ids
-    rating     REAL
+    rating     REAL,
+    city       TEXT NOT NULL DEFAULT ''         -- set by the restaurant picker, visible to the group
+);
+
+-- Group messages: visible to every member of the group.
+CREATE TABLE IF NOT EXISTS messages (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id   INTEGER NOT NULL REFERENCES clubs(id),
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    body       TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_messages_group ON messages (group_id, id);
+
+-- Notices: plain messages that stay until the user dismisses them.
+-- kind 'reminder': monthly "add your availability" (ref is the month, like 2026-12).
+-- kind 'cancelled': a planned dinner was cancelled.
+CREATE TABLE IF NOT EXISTS notices (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    group_id   INTEGER REFERENCES clubs(id),
+    kind       TEXT NOT NULL,
+    ref        TEXT,
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    dismissed  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (user_id, group_id, kind, ref)       -- one reminder per person, group, and month
 );
 
 CREATE TABLE IF NOT EXISTS ratings (
@@ -94,6 +120,10 @@ def init_db(reset=False):
 
     with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.executescript(SCHEMA)
+        # Upgrade a database created by an earlier version of the app (keeps all its data).
+        dinner_columns = [row[1] for row in conn.execute("PRAGMA table_info(dinners)")]
+        if "city" not in dinner_columns:
+            conn.execute("ALTER TABLE dinners ADD COLUMN city TEXT NOT NULL DEFAULT ''")
         conn.commit()
 
 

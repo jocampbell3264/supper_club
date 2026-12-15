@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import unicodedata
+from datetime import date, datetime
 from pathlib import Path
 
 from flask import Flask, g, jsonify, request, send_from_directory
@@ -131,6 +132,34 @@ def invite_user(group_id, from_id, username):
     return True
 
 
+def add_notice(user_id, group_id, kind, text, ref=None):
+    """Add a message that stays until the user dismisses it. Repeat reminders are ignored."""
+    get_db().execute(
+        "INSERT OR IGNORE INTO notices (user_id, group_id, kind, ref, text) VALUES (?, ?, ?, ?, ?)",
+        (user_id, group_id, kind, ref, text))
+
+
+def ensure_monthly_reminders(user_id):
+    """
+    Give this user one 'add your availability' reminder per group for the current month.
+    This runs when they use the app, so no scheduled job is needed on the host.
+    (The server's clock decides when a new month starts.)
+    """
+    today = date.today()
+    month_ref, month_name = today.strftime("%Y-%m"), today.strftime("%B")
+    db = get_db()
+    missing = db.execute(
+        "SELECT c.id, c.name FROM club_members m JOIN clubs c ON c.id = m.group_id "
+        "WHERE m.user_id = ? AND NOT EXISTS ("
+        "  SELECT 1 FROM notices n WHERE n.user_id = m.user_id AND n.group_id = m.group_id "
+        "  AND n.kind = 'reminder' AND n.ref = ?)", (user_id, month_ref)).fetchall()
+    for row in missing:
+        add_notice(user_id, row["id"], "reminder",
+                   f"It’s a new month. Add your availability for {month_name}.", month_ref)
+    if missing:
+        db.commit()
+
+
 def dinner_to_dict(row):
     dinner = dict(row)
     dinner["attendees"] = json.loads(dinner["attendees"])
@@ -193,9 +222,13 @@ def logout():
 @app.get("/api/me")
 def me():
     user = current_user()
-    count = get_db().execute("SELECT COUNT(*) FROM requests WHERE to_user_id = ? AND status = 'pending'",
-                             (user["id"],)).fetchone()[0]
-    return jsonify(user=user, notifications=count)
+    ensure_monthly_reminders(user["id"])
+    db = get_db()
+    waiting = db.execute("SELECT COUNT(*) FROM requests WHERE to_user_id = ? AND status = 'pending'",
+                         (user["id"],)).fetchone()[0]
+    notices = db.execute("SELECT COUNT(*) FROM notices WHERE user_id = ? AND dismissed = 0",
+                         (user["id"],)).fetchone()[0]
+    return jsonify(user=user, notifications=waiting + notices)
 
 
 # ---------- home, search, notifications ----------
@@ -248,11 +281,37 @@ def search():
 @app.get("/api/notifications")
 def notifications():
     user = current_user()
-    rows = get_db().execute(
+    db = get_db()
+    rows = db.execute(
         "SELECT r.id, r.kind, r.group_id, c.name AS group_name, u.username AS from_username "
         "FROM requests r JOIN clubs c ON c.id = r.group_id JOIN users u ON u.id = r.from_user_id "
         "WHERE r.to_user_id = ? AND r.status = 'pending' ORDER BY r.id DESC", (user["id"],)).fetchall()
-    return jsonify(items=[dict(r) for r in rows])
+    notices = db.execute(
+        "SELECT n.id, n.kind, n.group_id, c.name AS group_name, n.text, n.created_at "
+        "FROM notices n LEFT JOIN clubs c ON c.id = n.group_id "
+        "WHERE n.user_id = ? AND n.dismissed = 0 ORDER BY n.id DESC", (user["id"],)).fetchall()
+    return jsonify(items=[dict(r) for r in rows], notices=[dict(n) for n in notices])
+
+
+@app.post("/api/notices/<int:notice_id>/dismiss")
+def dismiss_notice(notice_id):
+    user = current_user()
+    db = get_db()
+    done = db.execute("UPDATE notices SET dismissed = 1 WHERE id = ? AND user_id = ?",
+                      (notice_id, user["id"]))
+    db.commit()
+    if done.rowcount == 0:
+        raise ApiError("Notice not found", 404)
+    return jsonify(ok=True)
+
+
+@app.post("/api/notices/dismiss_all")
+def dismiss_all_notices():
+    user = current_user()
+    db = get_db()
+    db.execute("UPDATE notices SET dismissed = 1 WHERE user_id = ? AND dismissed = 0", (user["id"],))
+    db.commit()
+    return jsonify(ok=True)
 
 
 @app.post("/api/notifications/<int:request_id>/respond")
@@ -340,9 +399,59 @@ def group_detail(gid):
             "SELECT user_id, score FROM ratings WHERE dinner_id = ?", (current["id"],))]
     history = [dinner_to_dict(r) for r in db.execute(
         "SELECT * FROM dinners WHERE group_id = ? AND status = 'completed' ORDER BY date DESC", (gid,))]
+    # The 100 most recent group messages, newest first.
+    messages = [dict(r) for r in db.execute(
+        "SELECT id, user_id, body, created_at FROM messages WHERE group_id = ? "
+        "ORDER BY id DESC LIMIT 100", (gid,))]
     return jsonify(group=group, members=members, availability=availability,
                    dinner=dinner_to_dict(current) if current else None,
-                   ratings=ratings, history=history)
+                   ratings=ratings, history=history, messages=messages)
+
+
+# ---------- group messages ----------
+
+MESSAGE_MAX = 500
+
+
+def clean_message(value):
+    """Trim a message, allow line breaks, and reject empty, too-long, or control-character text."""
+    text = value if isinstance(value, str) else ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    if not text:
+        raise ApiError("Write something first")
+    if len(text) > MESSAGE_MAX:
+        raise ApiError(f"Messages can be up to {MESSAGE_MAX} characters")
+    if any(unicodedata.category(ch) == "Cc" and ch not in "\n\t" for ch in text):
+        raise ApiError("That message has characters that can't be sent")
+    return text
+
+
+@app.post("/api/groups/<int:gid>/messages")
+def post_message(gid):
+    user = require_member(gid)
+    body = clean_message((request.json or {}).get("body"))
+    db = get_db()
+    cur = db.execute("INSERT INTO messages (group_id, user_id, body) VALUES (?, ?, ?)",
+                     (gid, user["id"], body))
+    db.commit()
+    return jsonify(ok=True, id=cur.lastrowid)
+
+
+@app.delete("/api/groups/<int:gid>/messages/<int:message_id>")
+def delete_message(gid, message_id):
+    user = require_member(gid)
+    db = get_db()
+    message = db.execute("SELECT user_id FROM messages WHERE id = ? AND group_id = ?",
+                         (message_id, gid)).fetchone()
+    if not message:
+        raise ApiError("Message not found", 404)
+    owner_id = db.execute("SELECT owner_id FROM clubs WHERE id = ?", (gid,)).fetchone()["owner_id"]
+    if message["user_id"] != user["id"] and owner_id != user["id"]:
+        raise ApiError("You can only delete your own messages", 403)
+    db.execute("DELETE FROM messages WHERE id = ?", (message_id,))
+    db.commit()
+    return jsonify(ok=True)
 
 
 # ---------- availability and dinners (per group) ----------
@@ -376,11 +485,29 @@ def create_dinner(gid):
 
 @app.patch("/api/groups/<int:gid>/dinner")
 def update_restaurant(gid):
-    require_member(gid)
-    db = get_db()
-    db.execute("UPDATE dinners SET restaurant = ? WHERE group_id = ? AND status = 'planned'",
-               (((request.json or {}).get("restaurant") or "").strip(), gid))
-    db.commit()
+    user = require_member(gid)
+    current = planned_dinner(gid)
+    if not current:
+        raise ApiError("No planned dinner", 404)
+    if current["picker_id"] != user["id"]:
+        raise ApiError("Only the restaurant picker can change these", 403)
+
+    body = request.json or {}
+    changes = {}
+    for field, label, limit in (("restaurant", "Restaurant", 80), ("city", "City", 60)):
+        if field in body:
+            value = clean_name(body[field])
+            if len(value) > limit:
+                raise ApiError(f"{label} must be {limit} characters or fewer")
+            if has_hidden_characters(value):
+                raise ApiError(f"{label} can't contain hidden or control characters")
+            changes[field] = value
+    if changes:
+        db = get_db()
+        db.execute("UPDATE dinners SET restaurant = ?, city = ? WHERE id = ?",
+                   (changes.get("restaurant", current["restaurant"]),
+                    changes.get("city", current["city"]), current["id"]))
+        db.commit()
     return jsonify(ok=True)
 
 
@@ -416,10 +543,16 @@ def close_dinner(gid):
 
 @app.delete("/api/groups/<int:gid>/dinner")
 def cancel_dinner(gid):
-    require_member(gid)
+    user = require_member(gid)
     current = planned_dinner(gid)
     if current:
         db = get_db()
+        # Tell everyone else in the group. The notice stays until they dismiss it.
+        when = datetime.strptime(current["date"], "%Y-%m-%d")
+        text = f"{user['username']} cancelled the dinner planned for {when:%A, %B} {when.day}."
+        for row in db.execute("SELECT user_id FROM club_members WHERE group_id = ? AND user_id != ?",
+                              (gid, user["id"])).fetchall():
+            add_notice(row["user_id"], gid, "cancelled", text)
         db.execute("DELETE FROM ratings WHERE dinner_id = ?", (current["id"],))
         db.execute("DELETE FROM dinners WHERE id = ?", (current["id"],))
         db.commit()

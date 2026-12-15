@@ -35,12 +35,22 @@ If you ran the earlier version, your old database is backed up automatically as 
 - **Home:** your groups, **Create group**, **Join group**, and **Notifications**.
 - **Create group:** name it and invite people by username.
 - **Join group:** search group names, or search people to see their groups, then request to join.
-- **Notifications:** accept or decline invites (to you) and join requests (to groups you own).
+- **Notifications:** accept or decline invites (to you) and join requests (to groups you own). Messages stay until you dismiss them:
+  a monthly "add your availability" reminder for each group, and a notice when someone cancels a planned dinner.
 - **Group page:** Calendar, Dinner, History, Members (with invite).
+- **Messages tab:** a message board for each group. Only members can read or post (500 characters each). You can delete your own messages, and the group owner can delete anyone's. The 100 newest are shown.
+- **Dinner tab:** the restaurant picker enters the city (everyone in the group sees it right away) and the restaurant
+  (hidden from everyone else until the day before).
+- Anything typed but not sent (the create-group form, the join search, unsaved dinner details) is cleared when you leave that screen or tab.
+
+## Updating an existing database
+
+The server upgrades an older database automatically when it starts (it adds the `city` column and the `notices` and `messages` tables and keeps all existing data).
+Monthly reminders are created the first time someone opens the app in a new month, so no scheduled job is needed. The server's clock (UTC on most hosts) decides when the month changes.
 
 ## Settings
 
-Edit `CONFIG` at the top of the script in `index.html`. `API_URL` is the server address.
+Edit `CONFIG` at the top of the script in `index.html`. Leave `API_URL` as `""` (blank) when the server itself serves the page, which is the normal case locally and online. Only fill it in if the page is hosted somewhere other than the server.
 
 ## Putting it on GitHub and online
 

@@ -153,7 +153,7 @@
     }
     .primary:hover { background: #f0d28f; }
     .ghost:hover { background: rgba(230, 196, 122, .15); }
-    input[type=text], input[type=password], select {
+    input[type=text], input[type=password], select, textarea {
       width: 100%;
       margin: 6px 0;
       padding: 10px 12px;
@@ -231,7 +231,7 @@
       vertical-align: 3px;
     }
     nav.sub { flex-wrap: wrap; gap: 0; }
-    nav.sub button { padding: 6px 10px 14px; font-size: 18px; }
+    nav.sub button { padding: 6px 6px 14px; font-size: 16px; }
     .btnrow { display: flex; gap: 10px; margin: 0 6px 28px; }
     .btnrow button { flex: 1; margin: 0; padding: 12px 8px; }
     .outline {
@@ -274,6 +274,9 @@
       color: var(--gold);
     }
     .chip button { border: 0; background: none; color: var(--gold); font-size: 18px; line-height: 1; cursor: pointer; }
+    textarea { resize: vertical; min-height: 70px; }
+    .msgbody { margin: 6px 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .message .ghost { margin: 0; padding: 4px 12px; font-size: 14px; }
     .actions { margin: 0 6px 18px; }
     form.card .primary { margin-top: 20px; }
     label.note { display: block; margin: 0 6px; }
@@ -348,6 +351,7 @@
       draftInvites: [],
       searchQ: "",          // join-group search
       search: null,
+      draftMessage: "",     // group message being typed
       flash: "",
       offline: false,
       lastSnapshot: null,
@@ -466,7 +470,7 @@
 
       // Don't redraw while someone is typing or choosing from a dropdown.
       const active = document.activeElement && document.activeElement.tagName;
-      if (active === "INPUT" || active === "SELECT") {
+      if (active === "INPUT" || active === "SELECT" || active === "TEXTAREA") {
         state.lastSnapshot = null;       // redraw on the next check instead
         return;
       }
@@ -487,7 +491,18 @@
     /* =====================================================
        NAVIGATION
        ===================================================== */
+    // Forget anything typed but not sent (the create-group form and the join search).
+    // Text boxes that aren't saved in "state" are rebuilt empty on every redraw.
+    function clearDrafts() {
+      state.draftName = "";
+      state.draftInvites = [];
+      state.searchQ = "";
+      state.search = null;
+      state.draftMessage = "";
+    }
+
     function go(screen, flash = "") {
+      clearDrafts();
       state.screen = screen;
       state.flash = flash;
       state.lastSnapshot = null;
@@ -497,7 +512,7 @@
     }
 
     function openGroup(id) { state.gid = id; state.tab = "avail"; go("group"); }
-    function goTab(tab) { state.tab = tab; state.flash = ""; render(); }
+    function goTab(tab) { clearDrafts(); state.tab = tab; state.flash = ""; render(); }
 
     function changeMonth(step) {
       const d = new Date(state.calYear, state.calMonth + step, 1);
@@ -609,6 +624,29 @@
       });
     }
 
+    function sendMessage(event) {
+      event.preventDefault();
+      const body = state.draftMessage.trim();
+      if (!body) return;
+      perform(async () => {
+        await api("/api/groups/" + state.gid + "/messages", "POST", { body });
+        state.draftMessage = "";
+      });
+    }
+
+    function deleteMessage(messageId) {
+      if (!confirm("Delete this message?")) return;
+      perform(() => api("/api/groups/" + state.gid + "/messages/" + messageId, "DELETE"));
+    }
+
+    function dismissNotice(noticeId) {
+      perform(() => api("/api/notices/" + noticeId + "/dismiss", "POST"));
+    }
+
+    function dismissAllNotices() {
+      perform(() => api("/api/notices/dismiss_all", "POST"));
+    }
+
     function sendInvite(event) {
       event.preventDefault();
       const username = $("#inviteName").value.trim();
@@ -674,11 +712,12 @@
       state.flash = "Dinner planned for " + escapeHtml(longDate(chosen)) + note + ".";
     }
 
-    function saveRestaurant() {
+    function saveDinnerDetails() {
+      const city = $("#city").value;
       const restaurant = $("#restaurant").value;
       perform(async () => {
-        await api("/api/groups/" + state.gid + "/dinner", "PATCH", { restaurant });
-        state.flash = "Restaurant saved.";
+        await api("/api/groups/" + state.gid + "/dinner", "PATCH", { city, restaurant });
+        state.flash = "Saved. Everyone in the group can now see the city.";
       });
     }
 
@@ -695,7 +734,7 @@
     }
 
     function cancelDinner() {
-      if (!confirm("Cancel this dinner?")) return;
+      if (!confirm("Cancel this dinner? Everyone else in the group will get a notification.")) return;
       perform(async () => {
         await api("/api/groups/" + state.gid + "/dinner", "DELETE");
         state.flash = "Dinner cancelled.";
@@ -823,7 +862,7 @@
     /* ---- Notifications ---- */
     function notifsScreen() {
       if (!state.notifs) return `<p class="note">Loading…</p>`;
-      const items = state.notifs.items.map((n) => `
+      const requests = state.notifs.items.map((n) => `
         <div class="card">
           <div>${n.kind === "invite"
             ? `<b>${escapeHtml(n.from_username)}</b> invited you to join <b>${escapeHtml(n.group_name)}</b>`
@@ -831,7 +870,25 @@
           <button class="ghost" onclick="respondTo(${n.id}, true)">Accept</button>
           <button class="ghost" onclick="respondTo(${n.id}, false)">Decline</button>
         </div>`).join("");
-      return items || `<div class="card"><p class="note" style="margin:0">Nothing new. Invites and join requests will show up here.</p></div>`;
+
+      // Messages stay here until you dismiss them.
+      const notices = state.notifs.notices || [];
+      const noticeCards = notices.map((n) => {
+        const sent = new Date(n.created_at.replace(" ", "T") + "Z");   // the server stores UTC
+        return `
+          <div class="card">
+            <div class="k" style="margin-top:0">${escapeHtml(n.group_name || "Supper Club")}</div>
+            <div>${escapeHtml(n.text)}</div>
+            <p class="note" style="margin:4px 0 8px">${escapeHtml(shortDate(toIso(sent)))}</p>
+            ${n.group_id ? `<button class="ghost" onclick="openGroup(${n.group_id})">Open group</button>` : ""}
+            <button class="ghost" onclick="dismissNotice(${n.id})">Dismiss</button>
+          </div>`;
+      }).join("");
+      const dismissAll = notices.length > 1
+        ? `<div class="btnrow"><button class="outline" onclick="dismissAllNotices()">Dismiss all messages</button></div>` : "";
+
+      return (requests + noticeCards + dismissAll) ||
+        `<div class="card"><p class="note" style="margin:0">Nothing new. Invites, join requests, and reminders will show up here.</p></div>`;
     }
 
     /* ---- A group: calendar, dinner, history, members ---- */
@@ -898,17 +955,19 @@
       const iAmAttending = dinner.attendees.includes(state.user.id);
       const myRating = g.ratings.find((r) => r.user_id === state.user.id);
 
-      // Restaurant section depends on who is looking and what day it is.
-      let restaurantHtml;
+      // The picker fills in the city and restaurant. Everyone sees the city as soon as it is saved;
+      // the restaurant stays hidden from everyone else until the day before.
+      let cityHtml, restaurantHtml;
       if (iAmPicker) {
+        cityHtml = `
+          <input type="text" id="city" maxlength="60" placeholder="City where the dinner will be" value="${escapeHtml(dinner.city)}">`;
         restaurantHtml = `
-          <input type="text" id="restaurant" placeholder="Choose a restaurant" value="${escapeHtml(dinner.restaurant)}">
-          <button class="ghost" onclick="saveRestaurant()">Save restaurant</button>
-          <p class="note">Only you see this until the day before.</p>`;
-      } else if (restaurantVisible) {
-        restaurantHtml = escapeHtml(dinner.restaurant || "Not chosen yet");
+          <input type="text" id="restaurant" maxlength="80" placeholder="Choose a restaurant" value="${escapeHtml(dinner.restaurant)}">
+          <button class="ghost" onclick="saveDinnerDetails()">Save</button>
+          <p class="note">Everyone sees the city once you save it. Only you see the restaurant until the day before.</p>`;
       } else {
-        restaurantHtml = "Hidden until the day before";
+        cityHtml = escapeHtml(dinner.city || "Not chosen yet");
+        restaurantHtml = restaurantVisible ? escapeHtml(dinner.restaurant || "Not chosen yet") : "Hidden until the day before";
       }
 
       const ratingHtml = dinnerHasHappened && iAmAttending ? `
@@ -929,6 +988,8 @@
           ${dinner.attendees.map((id) => escapeHtml(nameOf(id))).join(", ")}
           <div class="k">Restaurant picker</div>
           <b>${escapeHtml(nameOf(dinner.picker_id))}</b>
+          <div class="k">City</div>
+          ${cityHtml}
           <div class="k">Restaurant</div>
           ${restaurantHtml}
         </div>
@@ -951,7 +1012,7 @@
             <b>${escapeHtml(longDate(h.date))}</b>
             <b>${h.rating == null ? "Not rated" : "★ " + h.rating + " / 5"}</b>
           </div>
-          ${escapeHtml(h.restaurant)}
+          ${escapeHtml(h.restaurant)}${h.city ? ", " + escapeHtml(h.city) : ""}
           <p class="note" style="margin:4px 0 0">Picked by ${escapeHtml(nameOf(h.picker_id))} · ${h.attendees.length} attended</p>
         </div>`).join("");
 
@@ -961,6 +1022,34 @@
         `<div class="split"><span>${escapeHtml(nameOf(Number(id)))}</span><span>${pickCounts[id]}</span></div>`).join("");
 
       return dinnerCards + `<div class="card"><div class="k" style="margin-top:0">Times picked</div>${pickRows}</div>`;
+    }
+
+    function messagesTab() {
+      const g = state.g;
+      const iAmOwner = g.group.owner_id === state.user.id;
+      const list = g.messages.map((m) => {
+        const sent = new Date(m.created_at.replace(" ", "T") + "Z");      // the server stores UTC
+        const when = sent.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+        return `
+          <div class="card message">
+            <div class="split">
+              <b>${escapeHtml(nameOf(m.user_id))}</b>
+              <span class="note" style="margin:0">${escapeHtml(when)}</span>
+            </div>
+            <div class="msgbody">${escapeHtml(m.body)}</div>
+            ${m.user_id === state.user.id || iAmOwner
+              ? `<button class="ghost" onclick="deleteMessage(${m.id})">Delete</button>` : ""}
+          </div>`;
+      }).join("");
+      return `
+        <form class="card" onsubmit="sendMessage(event)">
+          <div class="k" style="margin-top:0">Message the group</div>
+          <p class="note">Everyone in this group can read it.</p>
+          <textarea id="messageBox" maxlength="500" rows="3" placeholder="Write a message"
+                    oninput="state.draftMessage = this.value">${escapeHtml(state.draftMessage)}</textarea>
+          <button type="submit" class="ghost">Send</button>
+        </form>
+        ${list || `<div class="card"><p class="note" style="margin:0">No messages yet.</p></div>`}`;
     }
 
     function membersTab() {
@@ -985,9 +1074,9 @@
     function groupScreen() {
       const g = state.g;
       if (!g) return `<p class="note">Loading…</p>`;
-      const tabs = [["avail", "Calendar"], ["dinner", "Dinner"], ["hist", "History"], ["members", "Members"]]
+      const tabs = [["avail", "Calendar"], ["dinner", "Dinner"], ["msgs", "Messages"], ["hist", "History"], ["members", "Members"]]
         .map(([id, label]) => `<button class="${state.tab === id ? "on" : ""}" onclick="goTab('${id}')">${label}</button>`).join("");
-      const body = { avail: calendarTab, dinner: dinnerTab, hist: historyTab, members: membersTab }[state.tab]();
+      const body = { avail: calendarTab, dinner: dinnerTab, msgs: messagesTab, hist: historyTab, members: membersTab }[state.tab]();
       return `
         <div class="group-title">
           <button class="ghost" onclick="go('home')">‹ Groups</button>
