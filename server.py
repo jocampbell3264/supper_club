@@ -9,6 +9,7 @@ import json
 import re
 import secrets
 import sqlite3
+import unicodedata
 from pathlib import Path
 
 from flask import Flask, g, jsonify, request, send_from_directory
@@ -19,6 +20,10 @@ from setup_db import DB_PATH, init_db
 BASE = Path(__file__).parent
 app = Flask(__name__)
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,20}$")
+
+# Make sure the tables exist. This runs when a web host imports this file,
+# not only when you start it yourself with "python server.py".
+init_db()
 
 
 # ---------- errors, database, CORS ----------
@@ -71,6 +76,24 @@ def current_user():
     if not row:
         raise ApiError("Please sign in", 401)
     return dict(row)
+
+
+def clean_name(text):
+    """Trim the ends and collapse repeated spaces inside a name."""
+    return " ".join((text or "").split())
+
+
+def name_key(text):
+    """
+    The form two names are compared in. It ignores upper/lower case (including
+    accented letters), extra spaces, and look-alike forms such as full-width letters.
+    """
+    return unicodedata.normalize("NFKC", clean_name(text)).casefold()
+
+
+def has_hidden_characters(text):
+    """True for control characters and invisible ones (like a zero-width space)."""
+    return any(unicodedata.category(ch).startswith("C") for ch in text)
 
 
 def is_member(group_id, user_id):
@@ -256,10 +279,16 @@ def respond(request_id):
 def create_group():
     user = current_user()
     body = request.json or {}
-    name = (body.get("name") or "").strip()
+    name = clean_name(body.get("name"))
     if not 2 <= len(name) <= 40:
         raise ApiError("Group name must be 2-40 characters")
+    if has_hidden_characters(name):
+        raise ApiError("Group name can't contain hidden or control characters")
     db = get_db()
+    # Compare against every existing name in a way that ignores case, spacing, and look-alikes.
+    # (The database's own UNIQUE rule below stays as a backstop.)
+    if any(name_key(row["name"]) == name_key(name) for row in db.execute("SELECT name FROM clubs")):
+        raise ApiError("A group with that name already exists", 409)
     try:
         cur = db.execute("INSERT INTO clubs (name, owner_id) VALUES (?, ?)", (name, user["id"]))
     except sqlite3.IntegrityError:
@@ -398,5 +427,6 @@ def cancel_dinner(gid):
 
 
 if __name__ == "__main__":
-    init_db()   # make sure the tables exist
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    # Only used when you run it yourself. A web host runs the "app" object directly.
+    # debug=False keeps the developer console off, so it is safe on a network.
+    app.run(host="0.0.0.0", port=5000, debug=False)
