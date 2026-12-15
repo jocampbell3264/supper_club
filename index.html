@@ -274,6 +274,8 @@
     .line:first-child { border-top: 0; padding-top: 0; }
     .line:last-child { padding-bottom: 0; }
     .line .ghost { margin: 0; white-space: nowrap; }
+    .rowbtns { display: flex; gap: 6px; }
+    .rowbtns .ghost { padding: 6px 12px; font-size: 15px; }
     .inline { display: flex; gap: 8px; align-items: center; }
     .inline input { margin: 6px 0; }
     .inline .ghost { margin: 0; }
@@ -396,7 +398,8 @@
     function nameOf(id) {
       if (state.user && id === state.user.id) return "You";
       const m = state.g && state.g.members.find((x) => x.id === id);
-      return m ? m.username : "Someone";
+      if (m) return m.username;
+      return (state.g && state.g.names && state.g.names[id]) || "Someone";   // people who have since left
     }
 
     function isDinnerDay(date) {
@@ -811,6 +814,27 @@
       });
     }
 
+    function removeMember(userId, username) {
+      if (!confirm("Remove " + username + " from this group? They’ll be taken off the planned dinner and their available dates will be cleared.")) return;
+      perform(async () => {
+        await api("/api/groups/" + state.gid + "/members/" + userId, "DELETE");
+        state.flash = escapeHtml(username) + " was removed from the group.";
+      });
+    }
+
+    async function leaveGroup() {
+      const name = state.g.group.name;
+      if (!confirm("Leave " + name + "? You’ll be taken off any planned dinner" +
+                   (state.g.group.is_public ? "." : ", and because this group is private you’ll need a new invite to come back."))) return;
+      try {
+        await api("/api/groups/" + state.gid + "/leave", "POST");
+        go("home", "You left " + escapeHtml(name) + ".");
+      } catch (e) {
+        state.flash = escapeHtml(e.message);
+        render();
+      }
+    }
+
     function setPrivacy(isPublic) {
       perform(async () => {
         await api("/api/groups/" + state.gid, "PATCH", { is_public: isPublic });
@@ -961,7 +985,7 @@
             <div class="k" style="margin-top:0">${escapeHtml(n.group_name || "Supper Club")}</div>
             <div>${escapeHtml(n.text)}</div>
             <p class="note" style="margin:4px 0 8px">${escapeHtml(shortDate(toIso(sent)))}</p>
-            ${n.group_id ? `<button class="ghost" onclick="openGroup(${n.group_id})">Open group</button>` : ""}
+            ${n.group_id && n.kind !== "removed" ? `<button class="ghost" onclick="openGroup(${n.group_id})">Open group</button>` : ""}
             <button class="ghost" onclick="dismissNotice(${n.id})">Dismiss</button>
           </div>`;
       }).join("");
@@ -1146,7 +1170,10 @@
           <span>${escapeHtml(m.username)}${m.id === state.user.id ? " (you)" : ""}</span>
           ${m.id === g.group.owner_id
             ? `<span class="note" style="margin:0">Owner</span>`
-            : iAmOwner ? `<button class="ghost" onclick="makeOwner(${m.id}, '${escapeHtml(m.username)}')">Make owner</button>` : ""}
+            : iAmOwner ? `<span class="rowbtns">
+                <button class="ghost" onclick="makeOwner(${m.id}, '${escapeHtml(m.username)}')">Make owner</button>
+                <button class="ghost" onclick="removeMember(${m.id}, '${escapeHtml(m.username)}')">Remove</button>
+              </span>` : ""}
         </div>`).join("");
 
       const privacy = iAmOwner ? `
@@ -1159,6 +1186,14 @@
             ${g.group.is_public ? "Make private" : "Make public"}</button>
         </div>` : "";
 
+      const leave = iAmOwner
+        ? `<p class="note" style="margin:0 6px">You’re the owner. To leave this group, make someone else the owner first.</p>`
+        : `<div class="card">
+             <div class="k" style="margin-top:0">Leave this group</div>
+             <p class="note">You’ll be taken off any planned dinner.</p>
+             <button class="ghost" onclick="leaveGroup()">Leave group</button>
+           </div>`;
+
       return `
         <div class="card">${rows}</div>
         ${privacy}
@@ -1169,7 +1204,8 @@
             <input type="text" id="inviteName" autocapitalize="none" placeholder="Username">
             <button type="submit" class="ghost">Invite</button>
           </div>
-        </form>`;
+        </form>
+        ${leave}`;
     }
 
     function groupScreen() {

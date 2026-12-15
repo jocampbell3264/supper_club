@@ -40,6 +40,10 @@ If you ran the earlier version, your old database is backed up automatically as 
 - **Group page:** Calendar, Dinner, Messages, History, Members (with invite).
 - **Owner:** the person who creates a group is its owner. The owner receives join requests, can hand ownership to another member
   (Members tab > Make owner), can switch the group between public and private, and can delete any group message.
+- **Removing and leaving:** the owner can remove a member (Members tab > Remove). Members can leave on their own (Members tab > Leave group); the owner must hand
+  ownership to someone else first. Either way the person comes off the planned dinner (same rules as "Remove me from this dinner"), and their available dates,
+  rating for the planned dinner, and pending invites are cleared. Their old messages and history stay, with their name. A removed person gets a notice, and can
+  ask to rejoin a public group; a private group needs a new invite.
 - **Public and private groups:** public groups appear in search and anyone can ask to join. Private groups are invite only: they don't
   appear in search (or in a person's group list), and join requests are refused. Choose this when creating the group, or change it later on the Members tab.
 - **Planning a dinner:** the owner plans it. Anyone else can plan it only when the owner has not marked themselves available on the best date(s),

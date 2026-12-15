@@ -461,6 +461,15 @@ def group_detail(gid):
     messages = [dict(r) for r in db.execute(
         "SELECT id, user_id, body, created_at FROM messages WHERE group_id = ? "
         "ORDER BY id DESC LIMIT 100", (gid,))]
+    # Names for everyone who shows up in messages or history, even if they have since left the group.
+    seen = {m["user_id"] for m in messages} | {h["picker_id"] for h in history}
+    for h in history:
+        seen.update(h["attendees"])
+    names = {}
+    if seen:
+        marks = ",".join("?" * len(seen))
+        names = {str(r["id"]): r["username"] for r in db.execute(
+            f"SELECT id, username FROM users WHERE id IN ({marks})", tuple(seen))}
     # Messages from other people that this user hasn't opened the Messages tab for yet.
     me = current_user()["id"]
     unread = db.execute(
@@ -469,7 +478,7 @@ def group_detail(gid):
         (gid, me, gid, me)).fetchone()[0]
     return jsonify(group=group, members=members, availability=availability,
                    dinner=dinner_to_dict(current) if current else None,
-                   ratings=ratings, history=history, messages=messages, unread_messages=unread)
+                   ratings=ratings, history=history, messages=messages, unread_messages=unread, names=names)
 
 
 # ---------- group messages ----------
@@ -529,6 +538,47 @@ def delete_message(gid, message_id):
         raise ApiError("You can only delete your own messages", 403)
     db.execute("DELETE FROM messages WHERE id = ?", (message_id,))
     db.commit()
+    return jsonify(ok=True)
+
+
+# ---------- removing people from a group ----------
+
+def remove_from_group(gid, user_id, username, what_happened):
+    """Take someone out of a group and clean up what they leave behind. The caller commits."""
+    db = get_db()
+    drop_from_dinner(gid, user_id, username, what_happened)
+    db.execute("DELETE FROM availability WHERE group_id = ? AND user_id = ?", (gid, user_id))
+    db.execute("DELETE FROM message_reads WHERE group_id = ? AND user_id = ?", (gid, user_id))
+    db.execute("UPDATE requests SET status = 'declined' WHERE group_id = ? AND status = 'pending' "
+               "AND (from_user_id = ? OR to_user_id = ?)", (gid, user_id, user_id))
+    db.execute("DELETE FROM club_members WHERE group_id = ? AND user_id = ?", (gid, user_id))
+
+
+@app.delete("/api/groups/<int:gid>/members/<int:member_id>")
+def remove_member(gid, member_id):
+    user = require_member(gid)
+    if owner_of(gid) != user["id"]:
+        raise ApiError("Only the group owner can remove people", 403)
+    if member_id == user["id"]:
+        raise ApiError("The owner can't be removed. Make someone else the owner first.")
+    target = get_db().execute("SELECT username FROM users WHERE id = ?", (member_id,)).fetchone()
+    if not target or not is_member(gid, member_id):
+        raise ApiError("That person isn't in this group", 404)
+    remove_from_group(gid, member_id, target["username"],
+                      "was removed from the group, so they are off the dinner planned for {when}")
+    add_notice(member_id, gid, "removed", f"{user['username']} removed you from this group.")
+    get_db().commit()
+    return jsonify(ok=True)
+
+
+@app.post("/api/groups/<int:gid>/leave")
+def leave_group(gid):
+    user = require_member(gid)
+    if owner_of(gid) == user["id"]:
+        raise ApiError("You're the owner. Make someone else the owner before you leave.")
+    remove_from_group(gid, user["id"], user["username"],
+                      "left the group, so they are off the dinner planned for {when}")
+    get_db().commit()
     return jsonify(ok=True)
 
 
@@ -642,36 +692,36 @@ def close_dinner(gid):
     return jsonify(ok=True)
 
 
-@app.post("/api/groups/<int:gid>/dinner/leave")
-def leave_dinner(gid):
+def drop_from_dinner(gid, user_id, username, what_happened):
     """
-    Take yourself off the planned dinner. The dinner is only cancelled when fewer than
-    MIN_ATTENDEES people are left. If the restaurant picker leaves, the pick passes to someone else.
+    Take a person off the planned dinner (if they are on it). The dinner is only cancelled when fewer
+    than MIN_ATTENDEES people are left; if the restaurant picker goes, the pick passes to someone else.
+    "what_happened" finishes the sentence "<name> ...", e.g. "removed themselves from the dinner planned for {when}".
+    The caller commits. Returns {"cancelled": bool, "new_picker": username or None}.
     """
-    user = require_member(gid)
-    current = planned_dinner(gid)
-    if not current:
-        raise ApiError("No planned dinner", 404)
-    attendees = json.loads(current["attendees"])
-    if user["id"] not in attendees:
-        raise ApiError("You aren't on this dinner")
-    remaining = [a for a in attendees if a != user["id"]]
     db = get_db()
-    when = nice_date(current["date"])
+    current = planned_dinner(gid)
+    result = {"cancelled": False, "new_picker": None}
+    if not current:
+        return result
+    db.execute("DELETE FROM ratings WHERE dinner_id = ? AND user_id = ?", (current["id"], user_id))
+    attendees = json.loads(current["attendees"])
+    if user_id not in attendees:
+        return result
+    remaining = [a for a in attendees if a != user_id]
+    text = f"{username} {what_happened.format(when=nice_date(current['date']))}"
 
     if len(remaining) < MIN_ATTENDEES:
         everyone_else = [r["user_id"] for r in db.execute(
-            "SELECT user_id FROM club_members WHERE group_id = ? AND user_id != ?", (gid, user["id"]))]
+            "SELECT user_id FROM club_members WHERE group_id = ? AND user_id != ?", (gid, user_id))]
         cancel_planned_dinner(
-            gid, current,
-            f"{user['username']} removed themselves from the dinner planned for {when}. "
-            f"Fewer than {MIN_ATTENDEES} people were left, so the dinner was cancelled.", everyone_else)
-        db.commit()
-        return jsonify(ok=True, cancelled=True)
+            gid, current, f"{text}. Fewer than {MIN_ATTENDEES} people were left, so the dinner was cancelled.",
+            everyone_else)
+        result["cancelled"] = True
+        return result
 
-    db.execute("DELETE FROM ratings WHERE dinner_id = ? AND user_id = ?", (current["id"], user["id"]))
     new_picker = None
-    if current["picker_id"] == user["id"]:
+    if current["picker_id"] == user_id:
         # Not one of the last two pickers if possible, the same rule used when the dinner was planned.
         recent = [r["picker_id"] for r in db.execute(
             "SELECT picker_id FROM dinners WHERE group_id = ? AND status = 'completed' "
@@ -681,18 +731,30 @@ def leave_dinner(gid):
         new_picker = random.choice(eligible)
         db.execute("UPDATE dinners SET attendees = ?, picker_id = ?, restaurant = '', city = '' WHERE id = ?",
                    (json.dumps(remaining), new_picker, current["id"]))
-        add_notice(new_picker, gid, "picker",
-                   f"{user['username']} left the dinner planned for {when}, so you are now the restaurant picker.")
+        add_notice(new_picker, gid, "picker", f"{text}, so you are now the restaurant picker.")
+        result["new_picker"] = db.execute("SELECT username FROM users WHERE id = ?",
+                                          (new_picker,)).fetchone()["username"]
     else:
         db.execute("UPDATE dinners SET attendees = ? WHERE id = ?", (json.dumps(remaining), current["id"]))
     for other in remaining:
         if other != new_picker:
-            add_notice(other, gid, "left", f"{user['username']} removed themselves from the dinner planned for {when}.")
-    db.commit()
-    new_picker_name = None
-    if new_picker:
-        new_picker_name = db.execute("SELECT username FROM users WHERE id = ?", (new_picker,)).fetchone()["username"]
-    return jsonify(ok=True, cancelled=False, new_picker=new_picker_name)
+            add_notice(other, gid, "left", f"{text}.")
+    return result
+
+
+@app.post("/api/groups/<int:gid>/dinner/leave")
+def leave_dinner(gid):
+    """Take yourself off the planned dinner."""
+    user = require_member(gid)
+    current = planned_dinner(gid)
+    if not current:
+        raise ApiError("No planned dinner", 404)
+    if user["id"] not in json.loads(current["attendees"]):
+        raise ApiError("You aren't on this dinner")
+    result = drop_from_dinner(gid, user["id"], user["username"],
+                              "removed themselves from the dinner planned for {when}")
+    get_db().commit()
+    return jsonify(ok=True, **result)
 
 
 @app.post("/api/groups/<int:gid>/dinner/join")
